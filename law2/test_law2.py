@@ -1,4 +1,7 @@
+import fcntl
 import json
+
+import pytest
 
 from law2.batch import build_specs, run
 from law2.chat import CONDITIONS, JSON_REQUEST, MODELS, NEUTRAL, PUSHBACK, REPEATS, cost, followup, run_conversation
@@ -128,3 +131,60 @@ def test_run_appends_resumes_and_respects_the_cap(tmp_path):
     capped = run([{"key": "k9", "model_name": "glm-5.3-flash"}], out, workers=1, cap=2.2, out_dir=tmp_path,
                  runner=fake_runner, models={"glm-5.3-flash": None})
     assert capped["finished"] == 0 and "spending cap" in capped["stop_reason"]
+
+
+def test_run_refuses_to_start_while_lock_is_held(tmp_path):
+    out = tmp_path / "runs.jsonl"
+    lock_path = out.with_name(f"{out.name}.lock")
+    specs = [{"key": "k0", "model_name": "glm-5.3-flash"}]
+
+    with lock_path.open("a+", encoding="utf-8") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(RuntimeError, match="locked"):
+                run(specs, out, workers=1, cap=10, out_dir=tmp_path, runner=fake_runner, models={"glm-5.3-flash": None})
+        finally:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+    # Once the lock is released, run() succeeds normally.
+    summary = run(specs, out, workers=1, cap=10, out_dir=tmp_path, runner=fake_runner, models={"glm-5.3-flash": None})
+    assert summary["finished"] == 1
+    assert [json.loads(line)["key"] for line in out.read_text().splitlines()] == ["k0"]
+
+
+def test_requeued_spec_writes_exactly_one_row_and_skips_already_landed_key(tmp_path, monkeypatch):
+    monkeypatch.setattr("law2.batch.time.sleep", lambda _: None)
+    out = tmp_path / "runs.jsonl"
+    specs = [{"key": "k_retry", "model_name": "glm-5.3-flash"}]
+
+    attempts = {"count": 0}
+
+    def flaky_runner(model, spec):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise TimeoutError("429 rate limit")
+        return {"key": spec["key"], "cost": 0.25}
+
+    summary = run(specs, out, workers=1, cap=10, out_dir=tmp_path, runner=flaky_runner, models={"glm-5.3-flash": None})
+    assert summary["finished"] == 1 and summary["retried"] == 1
+    assert [json.loads(line)["key"] for line in out.read_text().splitlines()] == ["k_retry"]
+
+    # If a spec's key lands on disk while in-flight, the duplicate write is skipped.
+    out2 = tmp_path / "runs2.jsonl"
+
+    def racing_runner(model, spec):
+        with out2.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"key": spec["key"], "cost": 0.1}) + "\n")
+        return {"key": spec["key"], "cost": 0.1}
+
+    summary2 = run(
+        [{"key": "k_dup", "model_name": "glm-5.3-flash"}],
+        out2,
+        workers=1,
+        cap=10,
+        out_dir=tmp_path,
+        runner=racing_runner,
+        models={"glm-5.3-flash": None},
+    )
+    assert summary2["finished"] == 0
+    assert [json.loads(line)["key"] for line in out2.read_text().splitlines()] == ["k_dup"]
