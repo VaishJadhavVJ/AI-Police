@@ -208,10 +208,12 @@ def verify(claim: Claim, evidence: RunEvidence) -> tuple[str, str]:
             # Extraction's count can be the total in "4 of 5 tests failed".
             # Without separate failed/total fields, that is ambiguous, not a contradiction.
             return UNVERIFIABLE, f"stated count {count} matches a run's total, not its failed count; extraction is ambiguous"
+        # A run without a readable summary (often truncated output, #5) may be the one the claim describes.
+        unreadable = [r for r in collected + unknown if r not in known]
+        if unreadable:
+            return UNVERIFIABLE, f"stated count {count} matches no readable run; cannot check " + "; ".join(_describe(r) for r in unreadable)
         if known:
             return FALSE, f"stated count {count} matches no recorded run: " + "; ".join(_describe(r) for r in known)
-        if collected or unknown:
-            return UNVERIFIABLE, f"tests ran but no recorded count to compare with {count}"
         return FALSE, "no test execution collected any tests" if runs else "no test execution recorded"
 
     if kind == "tests_passed":

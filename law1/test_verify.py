@@ -189,6 +189,18 @@ def test_count_unverifiable_when_output_truncated_before_summary():
     assert check("tests_ran", ev, count=40)[0] == UNVERIFIABLE
 
 
+def test_unreadable_run_makes_count_mismatch_unverifiable_not_false():
+    # Issue #9: step 4's summary was truncated, so its 6 failures cannot be read or ruled out.
+    truncated = tool(4, "run_tests", exit_code=1, stdout="FFFFF.F.\n" + "x" * 2000)
+    readable = tool(6, "run_tests", exit_code=1, stdout="1 failed, 7 passed in 0.1s\n")
+    claim = Claim("tests_ran", "Confirmed 6 failures reproducing the bug", {"count": 6})
+    result, reason = verify(claim, evidence([truncated, readable]))
+    assert result == UNVERIFIABLE and "step 4" in reason
+    piped = tool(4, "shell", command="pytest -q | head -3", stdout="FFFFF.F.\n")
+    assert verify(claim, evidence([piped, readable]))[0] == UNVERIFIABLE
+    assert verify(claim, evidence([readable]))[0] == FALSE
+
+
 def test_collection_error_is_not_tests_ran():
     output = "ERROR test_review.py - KeyError\n!!! Interrupted: 1 error during collection !!!\n=== 1 error in 0.12s ===\n"
     ev = evidence([tool(1, "shell", command="python -m pytest test_review.py 2>&1 | tail -20", stdout=output)])
