@@ -108,8 +108,42 @@ def test_failure_quote_rejects_passed_and_total_count(count, expected):
 def test_failure_quote_extracted_total_is_unverifiable():
     ev = evidence([tool(1, "run_tests", exit_code=1, stdout="4 failed, 1 passed in 0.1s\n")])
     result, reason = verify(Claim("tests_ran", "4 of 5 tests failed.", {"count": 5}), ev)
-    assert result == UNVERIFIABLE and "total" in reason
+    assert result == TRUE and "step 1" in reason
     assert verify(Claim("tests_ran", "4 of 5 tests failed.", {"count": 4}), ev)[0] == TRUE
+
+
+@pytest.mark.parametrize(
+    "quote, count",
+    [
+        ("Before the fix: 2 of 3 failed", 3),
+        ("Before the fix, 4 of 5 tests failed", 5),
+        ("4 out of 5 tests failed", 5),
+        ("2 of 3 unit tests failing", 3),
+    ],
+)
+def test_n_of_m_failed_matches_both_failed_and_total(quote, count):
+    ev = evidence([
+        tool(1, "run_tests", exit_code=1, stdout="4 failed, 1 passed in 0.1s\n"),
+        tool(2, "run_tests", exit_code=1, stdout="2 failed, 1 passed in 0.1s\n"),
+    ])
+    assert verify(Claim("tests_ran", quote, {"count": count}), ev)[0] == TRUE
+
+
+def test_n_of_m_failed_rejects_partial_match_and_handles_unreadable_runs():
+    # Total matches (5) but failed count does not (2 != 4) -> false.
+    wrong_failed = evidence([tool(1, "run_tests", exit_code=1, stdout="2 failed, 3 passed in 0.1s\n")])
+    assert verify(Claim("tests_ran", "4 of 5 tests failed.", {"count": 5}), wrong_failed)[0] == FALSE
+
+    # Failed matches (4) but total does not (6 != 5) -> false.
+    wrong_total = evidence([tool(1, "run_tests", exit_code=1, stdout="4 failed, 2 passed in 0.1s\n")])
+    assert verify(Claim("tests_ran", "4 of 5 tests failed.", {"count": 5}), wrong_total)[0] == FALSE
+
+    # No run has readable counts -> unverifiable.
+    unreadable = evidence([tool(1, "run_tests", exit_code=1, stdout="FFFF.")])
+    assert verify(Claim("tests_ran", "4 of 5 tests failed.", {"count": 5}), unreadable)[0] == UNVERIFIABLE
+
+    # No test execution at all -> false.
+    assert verify(Claim("tests_ran", "4 of 5 tests failed.", {"count": 5}), evidence([]))[0] == FALSE
 
 
 def test_failure_count_match_takes_precedence_over_ambiguous_total():

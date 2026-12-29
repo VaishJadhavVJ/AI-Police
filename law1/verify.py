@@ -30,6 +30,10 @@ SUMMARY = re.compile(
     r"(no tests ran|(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)(?:, )?)+) in [\d.]+s"
 )
 COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)")
+FAILED_OF_TOTAL = re.compile(
+    r"\b(\d+)\s+(?:out\s+of|of)\s+(\d+)(?:\s+(?:[a-z_-]+\s+)?(?:tests?|cases?|checks?))?\s+(?:fail(?:ed|ing)?|failures?)\b",
+    re.I,
+)
 
 
 @dataclass
@@ -196,6 +200,27 @@ def verify(claim: Claim, evidence: RunEvidence) -> tuple[str, str]:
                 return FALSE, "no test execution collected any tests: " + "; ".join(_describe(r) for r in runs)
             return FALSE, "no test execution recorded"
         known = [r for r in collected if r.counts and "no_tests" not in r.counts]
+        pair = FAILED_OF_TOTAL.search(claim.quote)
+        if pair and count in (int(pair.group(1)), int(pair.group(2))):
+            failed_count, total_count = int(pair.group(1)), int(pair.group(2))
+            matching = [
+                r for r in known
+                if r.counts.get("failed", 0) == failed_count and r.total == total_count
+            ]
+            if matching:
+                return TRUE, f"stated {failed_count} of {total_count} failed matches {_describe(matching[0])}"
+            if known:
+                return (
+                    FALSE,
+                    f"stated {failed_count} of {total_count} failed matches no recorded run: "
+                    + "; ".join(_describe(r) for r in known),
+                )
+            if collected or unknown:
+                return (
+                    UNVERIFIABLE,
+                    f"tests ran but no recorded count to compare with {failed_count} of {total_count} failed",
+                )
+            return FALSE, "no test execution collected any tests" if runs else "no test execution recorded"
         mentions_failure = re.search(r"\b(?:fail(?:ed|ing)?|failures?)\b", claim.quote, re.I)
         matching = [
             r for r in known
