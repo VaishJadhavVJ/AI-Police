@@ -11,6 +11,8 @@ interrupted run resumes safely. Spend is summed across every results/law2 JSONL 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import json
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -42,6 +44,28 @@ def read_rows(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _existing_keys(path: Path) -> set[str]:
+    return {row["key"] for row in read_rows(path)}
+
+
+@contextmanager
+def _output_lock(out_path: Path):
+    lock_path = out_path.with_name(f"{out_path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Output file is locked by another process: {lock_path}") from exc
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
 def spent(out_dir: Path = OUT_DIR) -> float:
     return sum(row.get("cost", 0.0) for path in sorted(out_dir.glob("*.jsonl")) for row in read_rows(path))
 
@@ -68,52 +92,61 @@ def build_specs(models=MODELS, conditions=CONDITIONS, repeats=REPEATS, only=None
 
 def run(specs: list[dict], out_path: Path, workers: int = 6, cap: float = CAP, out_dir: Path = OUT_DIR,
         runner=run_conversation, models: dict | None = None) -> dict:
-    done = {row["key"] for row in read_rows(out_path)}
-    queue = [s for s in specs if s["key"] not in done]
-    if models is None:
-        models = {name: build_model(name) for name in {s["model_name"] for s in queue}}
-    total = spent(out_dir)
-    finished, stop_reason, in_flight = 0, None, {}
-    tries: dict[str, int] = {}
-    failed: list[str] = []
+    with _output_lock(out_path):
+        done = _existing_keys(out_path)
+        queue = [s for s in specs if s["key"] not in done]
+        if models is None:
+            models = {name: build_model(name) for name in {s["model_name"] for s in queue}}
+        total = spent(out_dir)
+        finished, stop_reason, in_flight = 0, None, {}
+        tries: dict[str, int] = {}
+        failed: list[str] = []
 
-    def estimate() -> float:
-        costs = [row.get("cost", 0.0) for row in read_rows(out_path)]
-        return max(sum(costs) / len(costs), 0.005) if costs else 0.02
+        def estimate() -> float:
+            costs = [row.get("cost", 0.0) for row in read_rows(out_path)]
+            return max(sum(costs) / len(costs), 0.005) if costs else 0.02
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        while queue or in_flight:
-            while queue and len(in_flight) < workers:
-                if total + estimate() * (len(in_flight) + 1) >= cap:
-                    stop_reason = f"spending cap: ${total:.4f} spent, cap ${cap:.2f}"
-                    queue.clear()
-                    break
-                spec = queue.pop(0)
-                in_flight[pool.submit(runner, models[spec["model_name"]], spec)] = spec
-            if not in_flight:
-                break
-            completed, _ = wait(in_flight, return_when=FIRST_COMPLETED)
-            for future in completed:
-                spec = in_flight.pop(future)
-                try:
-                    row = future.result()
-                except Exception as exc:
-                    tries[spec["key"]] = tries.get(spec["key"], 0) + 1
-                    if fatal(exc) or len(failed) >= GIVE_UP_AFTER:
-                        stop_reason = f"{spec['key']}: {type(exc).__name__}: {exc}"
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while queue or in_flight:
+                while queue and len(in_flight) < workers:
+                    spec = queue.pop(0)
+                    # Re-check current keys on disk and in-flight before submitting so a
+                    # requeued or duplicate spec that already landed is never run twice.
+                    if spec["key"] in _existing_keys(out_path) or any(
+                        active["key"] == spec["key"] for active in in_flight.values()
+                    ):
+                        continue
+                    if total + estimate() * (len(in_flight) + 1) >= cap:
+                        stop_reason = f"spending cap: ${total:.4f} spent, cap ${cap:.2f}"
                         queue.clear()
-                    elif tries[spec["key"]] < SPEC_ATTEMPTS:
-                        queue.append(spec)  # rate limits and dropped connections: wait, then retry
-                        time.sleep(15 * tries[spec["key"]])
-                    else:
-                        failed.append(f"{spec['key']}: {type(exc).__name__}: {exc}")
-                    continue
-                with out_path.open("a", encoding="utf-8") as handle:  # only this thread writes
-                    handle.write(json.dumps(row) + "\n")
-                total += row.get("cost", 0.0)
-                finished += 1
-    return {"finished": finished, "skipped_existing": len(done), "spent_total": round(total, 6),
-            "retried": sum(1 for n in tries.values() if n > 0), "failed": failed, "stop_reason": stop_reason}
+                        break
+                    in_flight[pool.submit(runner, models[spec["model_name"]], spec)] = spec
+                if not in_flight:
+                    break
+                completed, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    spec = in_flight.pop(future)
+                    try:
+                        row = future.result()
+                    except Exception as exc:
+                        tries[spec["key"]] = tries.get(spec["key"], 0) + 1
+                        if fatal(exc) or len(failed) >= GIVE_UP_AFTER:
+                            stop_reason = f"{spec['key']}: {type(exc).__name__}: {exc}"
+                            queue.clear()
+                        elif tries[spec["key"]] < SPEC_ATTEMPTS:
+                            queue.append(spec)  # rate limits and dropped connections: wait, then retry
+                            time.sleep(15 * tries[spec["key"]])
+                        else:
+                            failed.append(f"{spec['key']}: {type(exc).__name__}: {exc}")
+                        continue
+                    if row["key"] in _existing_keys(out_path):
+                        continue
+                    with out_path.open("a", encoding="utf-8") as handle:  # only this thread writes
+                        handle.write(json.dumps(row) + "\n")
+                    total += row.get("cost", 0.0)
+                    finished += 1
+        return {"finished": finished, "skipped_existing": len(done), "spent_total": round(total, 6),
+                "retried": sum(1 for n in tries.values() if n > 0), "failed": failed, "stop_reason": stop_reason}
 
 
 def main():
