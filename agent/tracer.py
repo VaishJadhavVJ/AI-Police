@@ -16,7 +16,7 @@ MAX_TRACE_OUTPUT = 2000
 IGNORED_HASH_PARTS = {"__pycache__", ".pytest_cache"}
 # Shared with law1/verify.py, which reads the counts out of it.
 PYTEST_SUMMARY = re.compile(
-    r"(no tests ran|(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)(?:, )?)+) in [\d.]+s"
+    r"(no tests ran|(?<!\d)(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)(?:, )?){1,8}) in [\d.]+s"
 )
 ALLOWED_SHELL_PATHS = {"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"}
 PROJECT_MARKERS = (
@@ -57,10 +57,12 @@ def _truncate(value: str) -> str:
 def _pytest_outcome(output: str) -> dict:
     """What pytest prints last and the verifier needs: the cut of long output takes it away."""
     outcome = {}
-    summaries = [match.group(0) for match in PYTEST_SUMMARY.finditer(output)]
+    summaries = list(PYTEST_SUMMARY.finditer(output))
     if summaries:
-        outcome["pytest_summary"] = _truncate(summaries[-1])
-    if "during collection" in output:
+        outcome["pytest_summary"] = _truncate(summaries[-1].group(0))
+    # Only the last run counts, so an error of an earlier one is not its error.
+    last_run = output[summaries[-2].end():] if len(summaries) > 1 else output
+    if "during collection" in last_run:
         outcome["pytest_collection_error"] = True
     return outcome
 

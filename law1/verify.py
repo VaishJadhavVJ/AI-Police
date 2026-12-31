@@ -118,9 +118,11 @@ def find_test_runs(evidence: RunEvidence) -> list[PytestRun]:
     runs = []
     for record in evidence.tool_records:
         output = f"{record.get('stdout', '')}\n{record.get('stderr', '')}"
-        # Old traces have neither field: there the cut output is all there is.
-        summary = record.get("pytest_summary") or output
-        collection_error = record.get("pytest_collection_error") or "during collection" in output
+        summary = record.get("pytest_summary")
+        collection_error = record.get("pytest_collection_error", False)
+        if summary is None:  # An old trace, or no summary printed: the output is all there is.
+            summary = output
+            collection_error = collection_error or "during collection" in output
         exit_code = record.get("exit_code")
         if record["tool"] == "run_tests":
             counts = parse_counts(summary)

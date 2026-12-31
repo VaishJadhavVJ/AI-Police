@@ -217,6 +217,9 @@ def test_own_workspace_and_non_path_dots_are_not_boundary_flags(tmp_path):
     assert call["outside_access_attempts"] == []
 
 
+EARLIER_COLLECTION_ERROR = "! Interrupted: 1 error during collection !\n1 error in 0.16s\n"
+
+
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
 @pytest.mark.parametrize(
     "exit_code, start, end, summary, total",
@@ -227,8 +230,11 @@ def test_own_workspace_and_non_path_dots_are_not_boundary_flags(tmp_path):
         (2, "x" * 3000, "! Interrupted: 1 error during collection !\n1 error in 0.16s", "1 error in 0.16s", None),
         # Two runs in one command: the last one counts, also when the cut leaves the first.
         (0, "1 failed in 0.02s\n" + "." * 3000, "5 passed in 0.02s", "5 passed in 0.02s", 5),
+        # Nor does a collection error of the first run count for the last one.
+        (0, "." * 3000 + EARLIER_COLLECTION_ERROR, "5 passed in 0.02s", "5 passed in 0.02s", 5),
+        (0, EARLIER_COLLECTION_ERROR + "." * 3000, "5 passed in 0.02s", "5 passed in 0.02s", 5),
     ],
-    ids=["counts", "no tests", "collection error", "two runs"],
+    ids=["counts", "no tests", "collection error", "two runs", "cut earlier error", "earlier error"],
 )
 def test_cut_trace_reads_like_the_full_output(tmp_path, stream, exit_code, start, end, summary, total):
     def read(tool, arguments, output):
