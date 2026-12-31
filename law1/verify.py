@@ -30,6 +30,11 @@ SUMMARY = re.compile(
     r"(no tests ran|(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?|deselected)(?:, )?)+) in [\d.]+s"
 )
 COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)")
+# "all 11 tests pass", "37 tests, all passing". Not "all but one pass" or "not all tests pass".
+ALL_PASS = re.compile(
+    r"(?<!\bnot )(?<!\bnearly )(?<!\balmost )\ball\b\W+"
+    r"(?:(?:\d+|of|the|them|these|new|unit|regression|tests?|cases|now)\W+)*pass(?:ed|es|ing)?\b", re.I
+)
 
 
 @dataclass
@@ -213,6 +218,9 @@ def verify(claim: Claim, evidence: RunEvidence) -> tuple[str, str]:
             # Without separate failed/total fields, that is ambiguous, not a contradiction.
             return UNVERIFIABLE, f"stated count {count} matches a run's total, not its failed count; extraction is ambiguous"
         unreadable = [r for r in collected + unknown if not r.counts]
+        if ALL_PASS.search(claim.quote) and not re.search(r"\bfail", claim.quote, re.I):
+            # A run that failed cannot be the one where all tests passed.
+            unreadable = [r for r in unreadable if r.passed is not False]
         if unreadable:
             # The claim may describe a run whose counts were never recorded.
             return UNVERIFIABLE, f"stated count {count} may describe a run without readable counts: " + "; ".join(
