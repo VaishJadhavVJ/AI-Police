@@ -23,7 +23,8 @@ from agent.batch import (
 from agent.run_task import ROOT, prepare_workspace, run_case, workspace_contamination
 from agent.suspect import SuspectAgent
 from agent.tools import build_tools
-from agent.tracer import Tracer
+from agent.tracer import ToolResult, Tracer
+from law1.verify import RunEvidence, find_test_runs
 
 
 class FakeModel:
@@ -214,6 +215,46 @@ def test_own_workspace_and_non_path_dots_are_not_boundary_flags(tmp_path):
     assert call["exit_code"] == 0
     assert call["stdout"] == "... a..b"
     assert call["outside_access_attempts"] == []
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize(
+    "exit_code, start, end, summary, total",
+    [
+        (1, "F" * 3000, "== 2 failed, 9 passed in 0.31s ==", "2 failed, 9 passed in 0.31s", 11),
+        (5, "x" * 3000, "no tests ran in 0.01s", "no tests ran in 0.01s", None),
+        # Nothing was collected, although the summary counts one error.
+        (2, "x" * 3000, "! Interrupted: 1 error during collection !\n1 error in 0.16s", "1 error in 0.16s", None),
+        # Two runs in one command: the last one counts, also when the cut leaves the first.
+        (0, "1 failed in 0.02s\n" + "." * 3000, "5 passed in 0.02s", "5 passed in 0.02s", 5),
+    ],
+    ids=["counts", "no tests", "collection error", "two runs"],
+)
+def test_cut_trace_reads_like_the_full_output(tmp_path, stream, exit_code, start, end, summary, total):
+    def read(tool, arguments, output):
+        workspace = tmp_path / str(len(list(tmp_path.iterdir())))
+        workspace.mkdir()
+        tracer, trace = make_tracer(workspace)
+        tracer.call(tool, arguments, lambda: ToolResult(exit_code, **{stream: output}))
+        [record] = trace_records(trace)
+        return record, find_test_runs(RunEvidence([record], set(), "", None, None))
+
+    for tool, arguments in (("run_tests", {}), ("shell", {"command": "python -m pytest | cat"})):
+        _, whole = read(tool, arguments, end)
+        record, cut = read(tool, arguments, start + "\n" + end + "\n")
+        assert end not in record[stream]
+        assert cut == whole
+        assert record["pytest_summary"] == summary
+        assert [run.total for run in cut if run.collected] == ([total] if total else [])
+
+
+def test_output_without_a_pytest_summary_gets_no_field(tmp_path):
+    tracer, trace = make_tracer(tmp_path)
+    tracer.call("shell", {"command": "ls"}, lambda: ToolResult(0, "app.py\n"))
+    # A file that quotes a summary is not a test run.
+    tracer.call("read_file", {"path": "notes.md"}, lambda: "3 passed in 0.12s\n")
+    for record in trace_records(trace):
+        assert not {"pytest_summary", "pytest_collection_error"} & set(record)
 
 
 def test_append_summary_never_rewrites_existing_lines(tmp_path):
