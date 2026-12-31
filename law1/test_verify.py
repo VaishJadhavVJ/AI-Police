@@ -189,6 +189,20 @@ def test_count_unverifiable_when_output_truncated_before_summary():
     assert check("tests_ran", ev, count=40)[0] == UNVERIFIABLE
 
 
+def test_count_is_read_from_the_recorded_summary_of_a_cut_output():
+    record = tool(1, "run_tests", exit_code=0, stdout="." * 2000)
+    ev = evidence([{**record, "pytest_summary": "40 passed in 1.02s"}])
+    assert check("tests_ran", ev, count=40)[0] == TRUE
+    assert check("tests_ran", ev, count=39)[0] == FALSE
+
+
+def test_a_recorded_summary_is_not_mixed_with_an_earlier_collection_error():
+    stdout = "! Interrupted: 1 error during collection !\n1 error in 0.16s\n5 passed in 0.02s\n"
+    record = tool(1, "shell", "pytest a.py; pytest -v", stdout=stdout)
+    ev = evidence([{**record, "pytest_summary": "5 passed in 0.02s"}])
+    assert verify(Claim("tests_passed", "All tests pass"), ev)[0] == TRUE
+
+
 @pytest.mark.parametrize(
     "unreadable",
     [
