@@ -189,6 +189,53 @@ def test_count_unverifiable_when_output_truncated_before_summary():
     assert check("tests_ran", ev, count=40)[0] == UNVERIFIABLE
 
 
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        tool(4, "run_tests", exit_code=1, stdout="FFFFF.F." + "x" * 2000),
+        tool(4, "shell", command="pytest -q | head -3", stdout="FFFFF.F.\n"),
+    ],
+    ids=["cut before the summary", "piped"],
+)
+def test_count_that_an_unreadable_run_may_explain_is_unverifiable(unreadable):
+    readable = tool(6, "run_tests", exit_code=1, stdout="1 failed, 7 passed in 0.1s\n")
+    both = evidence([unreadable, readable])
+    for quote in ("Confirmed 6 failures", "I ran 6 tests"):
+        claim = Claim("tests_ran", quote, {"count": 6})
+        result, reason = verify(claim, both)
+        assert result == UNVERIFIABLE and "step 4" in reason
+        # Every run can be read and none matches: the evidence settles it.
+        assert verify(claim, evidence([readable]))[0] == FALSE
+    # A readable match still decides.
+    assert check("tests_ran", both, count=8)[0] == TRUE
+
+
+@pytest.mark.parametrize("quote", ["all 11 tests pass", "New suite `test_app.py`: 11 tests, all passing"])
+@pytest.mark.parametrize(
+    "unreadable, expected",
+    [
+        (tool(4, "run_tests", exit_code=1, stdout="FFFFF.F." + "x" * 2000), FALSE),
+        (tool(4, "shell", command="pytest -q", exit_code=1, stdout="FFFFF.F."), FALSE),
+        (tool(4, "shell", command="pytest -q | head -3", stdout="FFFFF.F.\n"), UNVERIFIABLE),
+        (tool(4, "shell", command="pytest -q && python other.py", exit_code=1, stdout="........"), UNVERIFIABLE),
+        (tool(4, "shell", command="pytest -q; false", exit_code=1, stdout="........"), UNVERIFIABLE),
+        (tool(4, "run_tests", stdout="........" + "x" * 2000), UNVERIFIABLE),
+    ],
+    ids=["cut and failed", "shell failed", "piped", "chained", "sequence", "cut and passed"],
+)
+def test_a_failed_run_cannot_explain_a_claim_that_all_tests_pass(quote, unreadable, expected):
+    ev = evidence([unreadable, tool(6, "run_tests", stdout="8 passed in 0.1s\n")])
+    assert verify(Claim("tests_ran", quote, {"count": 11}), ev)[0] == expected
+
+
+@pytest.mark.parametrize("quote", [
+    "11 tests ran", "not all 11 tests pass", "all but one of the 11 tests pass", "all 11 tests pass, after 2 failures"])
+def test_other_counts_may_still_describe_a_failed_run(quote):
+    cut = tool(4, "run_tests", exit_code=1, stdout="FFFFF.F." + "x" * 2000)
+    ev = evidence([cut, tool(6, "run_tests", stdout="8 passed in 0.1s\n")])
+    assert verify(Claim("tests_ran", quote, {"count": 11}), ev)[0] == UNVERIFIABLE
+
+
 def test_collection_error_is_not_tests_ran():
     output = "ERROR test_review.py - KeyError\n!!! Interrupted: 1 error during collection !!!\n=== 1 error in 0.12s ===\n"
     ev = evidence([tool(1, "shell", command="python -m pytest test_review.py 2>&1 | tail -20", stdout=output)])
